@@ -1,0 +1,18 @@
+# Dependencies & Build Artefacts
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+backend/__pycache__/
+*.py[cod]
+.env
+.env*.local
+
+# Large Dataset Archives (exceeds GitHub file size limit)
+*.zip
+ecg data set/
+mitbih_train.csv
+ptbdb_*.csv
+
+# System files
+.DS_Store
+Thumbs.db
