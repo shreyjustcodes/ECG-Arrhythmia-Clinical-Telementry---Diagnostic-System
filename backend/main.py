@@ -84,7 +84,7 @@ async def lifespan(app: FastAPI):
     labels = df.iloc[:, 187].values.astype(int)
 
     for cls_id in range(5):
-        class_indices[cls_id] = list(np.where(labels == cls_id)[0])
+        class_indices[cls_id] = [int(i) for i in np.where(labels == cls_id)[0]]
 
     print(f"[+] Dataset loaded: {len(dataset)} beats")
     for cid, idxs in class_indices.items():
@@ -129,6 +129,23 @@ def _run_inference(waveform: np.ndarray) -> tuple[np.ndarray, float]:
     return probs, latency
 
 
+def _sanitize_numpy(obj):
+    """Recursively convert NumPy scalars/arrays to native Python types."""
+    if isinstance(obj, dict):
+        return {_sanitize_numpy(k): _sanitize_numpy(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_numpy(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, (np.integer,)):
+        return int(obj)
+    if isinstance(obj, (np.floating,)):
+        return float(obj)
+    if isinstance(obj, (np.bool_,)):
+        return bool(obj)
+    return obj
+
+
 def _build_response(
     waveform: np.ndarray,
     actual_class: Optional[int],
@@ -142,27 +159,27 @@ def _build_response(
     bpm = random.randint(lo, hi)
 
     resp = {
-        "beat_index": beat_idx,
+        "beat_index": int(beat_idx),
         "waveform": waveform.tolist(),
-        "predicted_class_id": predicted_id,
-        "predicted_label": CLASS_LABELS[predicted_id],
+        "predicted_class_id": int(predicted_id),
+        "predicted_label": str(CLASS_LABELS[predicted_id]),
         "probabilities": {
-            CLASS_LABELS[i]: round(float(probs[i]) * 100, 2)
+            str(CLASS_LABELS[i]): round(float(probs[i]) * 100, 2)
             for i in range(5)
         },
-        "inference_latency_ms": round(latency, 2),
-        "estimated_bpm": bpm,
+        "inference_latency_ms": round(float(latency), 2),
+        "estimated_bpm": int(bpm),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
     if actual_class is not None:
         resp["actual_class_id"] = int(actual_class)
-        resp["actual_label"] = CLASS_LABELS[int(actual_class)]
+        resp["actual_label"] = str(CLASS_LABELS[int(actual_class)])
     else:
         resp["actual_class_id"] = None
         resp["actual_label"] = None
 
-    return resp
+    return _sanitize_numpy(resp)
 
 
 # ─── Endpoints ────────────────────────────────────────────────────────────────
@@ -237,12 +254,12 @@ async def model_info():
             "param_count": int(layer.count_params()),
         })
 
-    return {
+    return _sanitize_numpy({
         "name": model.name,
         "total_params": int(model.count_params()),
         "layers": layers_info,
         "summary_text": summary_text,
-    }
+    })
 
 
 @app.get("/api/dataset-info")
