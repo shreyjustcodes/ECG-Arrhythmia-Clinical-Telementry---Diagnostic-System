@@ -103,9 +103,24 @@ export default function ECGDashboard() {
   const [clock, setClock] = useState("");
   const [spo2, setSpo2] = useState(98);
 
+  // Injected button state for immediate visual feedback
+  const [activeInjectId, setActiveInjectId] = useState<number | null>(null);
+  const [injectedBadge, setInjectedBadge] = useState<{ id: number; label: string } | null>(null);
+
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const canvasContainerRef = useRef<HTMLDivElement>(null);
   const canvasStateRef = useRef({ drawX: 0 });
+
+  // Stream refs to prevent race conditions
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+
+  const speedRef = useRef(speed);
+  speedRef.current = speed;
+
+  const timerRef = useRef<NodeJS.Timeout | null>(null);
+  const pauseUntilRef = useRef<number>(0);
+  const activeInjectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
   // ─── Clock ────────────────────────────────────────────────────────────────
 
@@ -131,41 +146,6 @@ export default function ECGDashboard() {
     const id = setInterval(check, 5000);
     return () => clearInterval(id);
   }, []);
-
-  // ─── Fetch Beat ───────────────────────────────────────────────────────────
-
-  const fetchBeat = useCallback(async (forceClass?: number) => {
-    try {
-      const url =
-        forceClass !== undefined
-          ? `${API_BASE}/api/next-beat?force_class=${forceClass}`
-          : `${API_BASE}/api/next-beat`;
-      const res = await fetch(url);
-      if (!res.ok) return;
-      const data: BeatData = await res.json();
-
-      setCurrentBeat(data);
-      setLatency(data.inference_latency_ms);
-      setIsOnline(true);
-      setTotalBeats((p) => p + 1);
-      setSpo2(Math.floor(Math.random() * 3) + 97);
-      if (data.predicted_class_id === 0) setNormalBeats((p) => p + 1);
-      if (data.predicted_class_id !== 0) {
-        setAnomalyLog((prev) => [data, ...prev].slice(0, 200));
-      }
-      drawBeatOnCanvas(data.waveform, data.predicted_class_id);
-    } catch {
-      setIsOnline(false);
-    }
-  }, []);
-
-  // ─── Auto-play ────────────────────────────────────────────────────────────
-
-  useEffect(() => {
-    if (!isPlaying) return;
-    const id = setInterval(() => fetchBeat(), 800 / speed);
-    return () => clearInterval(id);
-  }, [isPlaying, speed, fetchBeat]);
 
   // ─── Canvas Drawing ───────────────────────────────────────────────────────
 
@@ -307,6 +287,128 @@ export default function ECGDashboard() {
     return () => observer.disconnect();
   }, []);
 
+  // ─── Stream Loops & Injection ─────────────────────────────────────────────
+
+  // Fetch sequential normal beat
+  const fetchSequentialBeat = useCallback(async () => {
+    // If paused due to active injection, do not overwrite
+    if (Date.now() < pauseUntilRef.current) return;
+
+    try {
+      const res = await fetch(`${API_BASE}/api/next-beat`);
+      if (!res.ok) return;
+      const data: BeatData = await res.json();
+
+      // Guard check again if injection arrived during network in-flight
+      if (Date.now() < pauseUntilRef.current) return;
+
+      setCurrentBeat(data);
+      setLatency(data.inference_latency_ms);
+      setIsOnline(true);
+      setTotalBeats((p) => p + 1);
+      setSpo2(Math.floor(Math.random() * 3) + 97);
+      if (data.predicted_class_id === 0) setNormalBeats((p) => p + 1);
+      if (data.predicted_class_id !== 0) {
+        setAnomalyLog((prev) => [data, ...prev].slice(0, 200));
+      }
+      drawBeatOnCanvas(data.waveform, data.predicted_class_id);
+    } catch {
+      setIsOnline(false);
+    }
+  }, [drawBeatOnCanvas]);
+
+  const runStreamTick = useCallback(() => {
+    if (!isPlayingRef.current) return;
+    const intervalMs = 800 / speedRef.current;
+
+    fetchSequentialBeat().finally(() => {
+      if (isPlayingRef.current) {
+        const remainingPause = Math.max(0, pauseUntilRef.current - Date.now());
+        const delay = remainingPause > 0 ? remainingPause : intervalMs;
+        timerRef.current = setTimeout(runStreamTick, delay);
+      }
+    });
+  }, [fetchSequentialBeat]);
+
+  useEffect(() => {
+    if (isPlaying) {
+      runStreamTick();
+    } else {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    }
+    return () => {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [isPlaying, speed, runStreamTick]);
+
+  // ─── Force Inject Arrhythmia (Immediate & Race-Condition Safe) ─────────────
+
+  const injectArrhythmia = useCallback(
+    async (classId: number) => {
+      // 1. Instant visual feedback on button & badge
+      setActiveInjectId(classId);
+      setInjectedBadge({ id: classId, label: CLASS_SHORT[classId] });
+
+      if (activeInjectTimeoutRef.current) {
+        clearTimeout(activeInjectTimeoutRef.current);
+      }
+      activeInjectTimeoutRef.current = setTimeout(() => {
+        setActiveInjectId(null);
+        setInjectedBadge(null);
+      }, 2500);
+
+      // 2. Pause the stream timer for 2.5s so the injected arrhythmia stays on screen!
+      pauseUntilRef.current = Date.now() + 2500;
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+
+      try {
+        // 3. Bulletproof query param matching backend route
+        const url = `${API_BASE}/api/next-beat?force_class=${classId}&class_id=${classId}&target_class=${classId}`;
+        const res = await fetch(url);
+        if (!res.ok) return;
+        const data: BeatData = await res.json();
+
+        // 4. Immediate Canvas & UI Injection
+        setCurrentBeat(data);
+        setLatency(data.inference_latency_ms);
+        setIsOnline(true);
+        setTotalBeats((p) => p + 1);
+        setSpo2(Math.floor(Math.random() * 3) + 97);
+        if (data.predicted_class_id === 0) setNormalBeats((p) => p + 1);
+        if (data.predicted_class_id !== 0 || classId > 0) {
+          setAnomalyLog((prev) => [data, ...prev].slice(0, 200));
+        }
+
+        drawBeatOnCanvas(data.waveform, data.predicted_class_id);
+      } catch {
+        setIsOnline(false);
+      } finally {
+        // 5. Schedule resumption of stream loop if stream was actively playing
+        if (isPlayingRef.current) {
+          timerRef.current = setTimeout(runStreamTick, 2500);
+        }
+      }
+    },
+    [drawBeatOnCanvas, runStreamTick]
+  );
+
+  const stepForward = useCallback(() => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    fetchSequentialBeat();
+  }, [fetchSequentialBeat]);
+
   // ─── Computed Values ──────────────────────────────────────────────────────
 
   const arrhythmiaBurden = useMemo(() => {
@@ -343,14 +445,13 @@ export default function ECGDashboard() {
 
   return (
     <div className="h-screen w-screen overflow-hidden relative">
-      {/* ═══ BALATRO WEBGL BACKGROUND ═══ */}
+      {/* ═══ BALATRO WEBGL BACKGROUND (STRICTLY POINTER-EVENTS NONE) ═══ */}
       <div
         style={{
+          position: "fixed",
+          inset: 0,
           width: "100vw",
           height: "100vh",
-          position: "fixed",
-          top: 0,
-          left: 0,
           zIndex: 0,
           pointerEvents: "none",
         }}
@@ -366,11 +467,11 @@ export default function ECGDashboard() {
         />
       </div>
 
-      {/* ═══ UI OVERLAY ═══ */}
-      <div className="relative z-10 h-full w-full flex flex-col" style={{ pointerEvents: "auto" }}>
+      {/* ═══ UI OVERLAY (Z-20 & POINTER-EVENTS AUTO) ═══ */}
+      <main className="relative z-20 h-full w-full flex flex-col pointer-events-auto overflow-hidden">
 
         {/* ── TOP HEADER BAR ── */}
-        <header className="glass-header px-4 py-2 flex items-center justify-between shrink-0">
+        <header className="glass-header px-4 py-2 flex items-center justify-between shrink-0 relative z-20 pointer-events-auto">
           {/* Left: Branding */}
           <div className="flex items-center gap-3">
             <div className="flex items-center gap-2">
@@ -464,9 +565,9 @@ export default function ECGDashboard() {
         </header>
 
         {/* ── MAIN BODY ── */}
-        <div className="flex-1 flex flex-col p-2 gap-2 min-h-0 overflow-hidden">
+        <div className="flex-1 flex flex-col p-2 gap-2 min-h-0 overflow-hidden relative z-20 pointer-events-auto">
           {/* Row 1: Canvas + Morphology */}
-          <div className="flex gap-2 min-h-0" style={{ flex: "5 1 0%" }}>
+          <div className="flex gap-2 min-h-0" style={{ flex: "4.5 1 0%" }}>
             {/* ── ECG Oscilloscope ── */}
             <div
               ref={canvasContainerRef}
@@ -496,7 +597,7 @@ export default function ECGDashboard() {
             {/* ── Beat Morphology ── */}
             <div
               className="glass-panel p-3 flex flex-col shrink-0"
-              style={{ width: "300px", minHeight: 0 }}
+              style={{ width: "290px", minHeight: 0 }}
             >
               <div className="flex items-center justify-between mb-1">
                 <span className="text-[10px] font-bold text-white/40 tracking-wider">
@@ -580,16 +681,16 @@ export default function ECGDashboard() {
           </div>
 
           {/* Row 2: Verdict + Probability + Controls */}
-          <div className="flex gap-2 min-h-0" style={{ flex: "3 1 0%" }}>
+          <div className="flex gap-2 min-h-0" style={{ flex: "3.5 1 0%" }}>
             {/* ── AI VERDICT ── */}
             <div
-              className="glass-panel-strong p-4 flex flex-col justify-center items-center shrink-0 relative overflow-hidden"
-              style={{ width: "260px", minHeight: 0 }}
+              className="glass-panel-strong p-3 flex flex-col justify-center items-center shrink-0 relative overflow-hidden"
+              style={{ width: "250px", minHeight: 0 }}
             >
               {/* Accent border glow */}
               {currentBeat && (
                 <div
-                  className="absolute inset-0 rounded-xl"
+                  className="absolute inset-0 rounded-xl pointer-events-none"
                   style={{
                     boxShadow: `inset 0 0 30px ${predColor}15, 0 0 20px ${predColor}10`,
                     borderLeft: `3px solid ${predColor}`,
@@ -600,13 +701,13 @@ export default function ECGDashboard() {
               {currentBeat ? (
                 <div className="relative z-10 flex flex-col items-center w-full">
                   {/* Status icon + badge */}
-                  <div className="flex items-center gap-2 mb-2">
+                  <div className="flex items-center gap-2 mb-1.5">
                     <span style={{ color: predColor }}>
-                      {currentBeat.predicted_class_id === 0 && <ShieldCheck className="w-6 h-6" />}
-                      {currentBeat.predicted_class_id === 1 && <AlertTriangle className="w-6 h-6" />}
-                      {currentBeat.predicted_class_id === 2 && <Zap className={`w-6 h-6 ${isCritical ? "animate-critical-flash" : ""}`} />}
-                      {currentBeat.predicted_class_id === 3 && <Activity className="w-6 h-6" />}
-                      {currentBeat.predicted_class_id === 4 && <HelpCircle className="w-6 h-6" />}
+                      {currentBeat.predicted_class_id === 0 && <ShieldCheck className="w-5 h-5" />}
+                      {currentBeat.predicted_class_id === 1 && <AlertTriangle className="w-5 h-5" />}
+                      {currentBeat.predicted_class_id === 2 && <Zap className={`w-5 h-5 ${isCritical ? "animate-critical-flash" : ""}`} />}
+                      {currentBeat.predicted_class_id === 3 && <Activity className="w-5 h-5" />}
+                      {currentBeat.predicted_class_id === 4 && <HelpCircle className="w-5 h-5" />}
                     </span>
                     <span
                       className="px-2 py-0.5 rounded text-[10px] font-black tracking-wider"
@@ -622,38 +723,41 @@ export default function ECGDashboard() {
 
                   {/* Classification */}
                   <div
-                    className="text-center font-black text-sm mb-1 tracking-wide leading-tight"
+                    className="text-center font-black text-xs mb-1 tracking-wide leading-tight truncate w-full"
                     style={{ color: predColor }}
                   >
                     {CLASS_SHORT[currentBeat.predicted_class_id]}
                   </div>
 
                   {/* Confidence */}
-                  <div className="text-4xl font-black text-white mb-2 tabular-nums">
+                  <div className="text-3xl font-black text-white mb-1.5 tabular-nums">
                     {confidence.toFixed(1)}
-                    <span className="text-base text-white/40 font-bold">%</span>
+                    <span className="text-sm text-white/40 font-bold">%</span>
                   </div>
 
                   {/* Ground Truth */}
                   <div
-                    className="w-full rounded-lg p-2 text-center"
+                    className="w-full rounded-lg p-1.5 text-center"
                     style={{ background: "rgba(255,255,255,0.03)" }}
                   >
-                    <div className="text-[10px] text-white/30 mb-0.5">GROUND TRUTH</div>
-                    <div className="flex items-center justify-center gap-2 text-xs">
-                      <span style={{ color: predColor }}>{currentBeat.predicted_label}</span>
+                    <div className="text-[9px] text-white/30 mb-0.5">GROUND TRUTH</div>
+                    <div className="flex items-center justify-center gap-1.5 text-[11px]">
+                      <span className="truncate max-w-[90px]" style={{ color: predColor }}>
+                        {currentBeat.predicted_label.split(" (")[0]}
+                      </span>
                       {currentBeat.actual_label && (
                         <>
                           <span className="text-white/20">vs</span>
                           <span
+                            className="truncate max-w-[90px]"
                             style={{ color: CLASS_COLORS[currentBeat.actual_class_id ?? 0] }}
                           >
-                            {currentBeat.actual_label}
+                            {currentBeat.actual_label.split(" (")[0]}
                           </span>
                           {matchesGT ? (
-                            <span className="text-emerald-400 font-black text-sm">✓</span>
+                            <span className="text-emerald-400 font-black text-xs">✓</span>
                           ) : (
-                            <span className="text-red-400 font-black text-sm">✗</span>
+                            <span className="text-red-400 font-black text-xs">✗</span>
                           )}
                         </>
                       )}
@@ -662,7 +766,7 @@ export default function ECGDashboard() {
                 </div>
               ) : (
                 <div className="text-white/20 text-xs text-center">
-                  <ShieldAlert className="w-8 h-8 mx-auto mb-2 text-white/10" />
+                  <ShieldAlert className="w-7 h-7 mx-auto mb-1.5 text-white/10" />
                   Awaiting classification...
                 </div>
               )}
@@ -709,76 +813,106 @@ export default function ECGDashboard() {
               </div>
             </div>
 
-            {/* ── CONTROLS ── */}
+            {/* ── CONTROLS PANEL (FIXED CLIPPING & INSTANT INJECTION) ── */}
             <div
-              className="glass-panel p-3 flex flex-col gap-1.5 shrink-0 overflow-y-auto"
-              style={{ width: "220px", minHeight: 0 }}
+              className="glass-panel p-2.5 flex flex-col justify-between shrink-0 relative z-20 pointer-events-auto w-[240px] min-h-0 overflow-y-auto"
             >
-              <div className="text-[10px] font-bold text-white/30 tracking-wider">
-                STREAM CONTROLS
-              </div>
+              {/* Top Controls Section */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[10px] font-bold text-white/40 tracking-wider">
+                  <span>STREAM CONTROLS</span>
+                  {injectedBadge && (
+                    <span
+                      className="text-[9px] px-1.5 py-0.2 rounded font-black animate-pulse"
+                      style={{
+                        background: CLASS_COLORS[injectedBadge.id] + "25",
+                        color: CLASS_COLORS[injectedBadge.id],
+                        border: `1px solid ${CLASS_COLORS[injectedBadge.id]}50`,
+                      }}
+                    >
+                      INJECTED: C{injectedBadge.id}
+                    </span>
+                  )}
+                </div>
 
-              {/* Play / Step */}
-              <div className="flex gap-1.5">
-                <button
-                  onClick={() => setIsPlaying(!isPlaying)}
-                  className="glass-button flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-bold"
-                  style={{
-                    borderColor: isPlaying ? "rgba(239,68,68,0.3)" : "rgba(16,185,129,0.3)",
-                    color: isPlaying ? "#f87171" : "#10B981",
-                    background: isPlaying ? "rgba(239,68,68,0.1)" : "rgba(16,185,129,0.1)",
-                  }}
-                >
-                  {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                  {isPlaying ? "Pause" : "Play"}
-                </button>
-                <button
-                  onClick={() => fetchBeat()}
-                  className="glass-button px-3 py-2 text-xs font-bold"
-                  style={{ color: "#00adff", borderColor: "rgba(0,173,255,0.2)" }}
-                >
-                  <SkipForward className="w-3.5 h-3.5" />
-                </button>
-              </div>
-
-              {/* Speed */}
-              <div className="flex gap-1">
-                {[0.5, 1, 2].map((s) => (
+                {/* Play / Step */}
+                <div className="flex gap-1.5">
                   <button
-                    key={s}
-                    onClick={() => setSpeed(s)}
-                    className="flex-1 py-1 rounded-md text-[10px] font-bold transition-all"
+                    onClick={() => setIsPlaying(!isPlaying)}
+                    className="glass-button flex-1 flex items-center justify-center gap-1.5 py-1.5 text-xs font-bold transition-all cursor-pointer"
                     style={{
-                      background: speed === s ? "rgba(0,173,255,0.15)" : "rgba(255,255,255,0.04)",
-                      color: speed === s ? "#00adff" : "rgba(255,255,255,0.3)",
-                      border: `1px solid ${speed === s ? "rgba(0,173,255,0.3)" : "transparent"}`,
+                      borderColor: isPlaying ? "rgba(239,68,68,0.4)" : "rgba(16,185,129,0.4)",
+                      color: isPlaying ? "#f87171" : "#10B981",
+                      background: isPlaying ? "rgba(239,68,68,0.15)" : "rgba(16,185,129,0.15)",
                     }}
                   >
-                    {s}x
+                    {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                    {isPlaying ? "Pause" : "Play"}
                   </button>
-                ))}
+                  <button
+                    onClick={stepForward}
+                    title="Step 1 Beat Forward"
+                    className="glass-button px-2.5 py-1.5 text-xs font-bold text-[#00adff] border-[#00adff]/30 hover:bg-[#00adff]/20 transition-all cursor-pointer"
+                  >
+                    <SkipForward className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Speed */}
+                <div className="flex gap-1">
+                  {[0.5, 1, 2].map((s) => (
+                    <button
+                      key={s}
+                      onClick={() => setSpeed(s)}
+                      className="flex-1 py-0.5 rounded text-[9px] font-bold transition-all cursor-pointer"
+                      style={{
+                        background: speed === s ? "rgba(0,173,255,0.2)" : "rgba(255,255,255,0.04)",
+                        color: speed === s ? "#00adff" : "rgba(255,255,255,0.35)",
+                        border: `1px solid ${speed === s ? "rgba(0,173,255,0.4)" : "rgba(255,255,255,0.05)"}`,
+                      }}
+                    >
+                      {s}x
+                    </button>
+                  ))}
+                </div>
               </div>
 
-              {/* Inject */}
-              <div className="text-[10px] font-bold text-white/30 tracking-wider flex items-center gap-1 mt-0.5">
-                <Syringe className="w-3 h-3" />
-                INJECT ARRHYTHMIA
-              </div>
-              <div className="flex flex-col gap-1">
-                {[0, 1, 2, 3, 4].map((cls) => (
-                  <button
-                    key={cls}
-                    onClick={() => fetchBeat(cls)}
-                    className="glass-button w-full py-1 text-[10px] font-bold text-left px-2"
-                    style={{
-                      borderColor: CLASS_COLORS[cls] + "25",
-                      color: CLASS_COLORS[cls],
-                      background: CLASS_COLORS[cls] + "0a",
-                    }}
-                  >
-                    [{cls}] {CLASS_LABELS[cls].split(" (")[0]}
-                  </button>
-                ))}
+              {/* Inject Section */}
+              <div className="space-y-1 mt-1">
+                <div className="text-[10px] font-bold text-white/40 tracking-wider flex items-center gap-1">
+                  <Syringe className="w-3 h-3 text-red-400" />
+                  <span>INJECT ARRHYTHMIA</span>
+                </div>
+
+                <div className="flex flex-col gap-1">
+                  {[0, 1, 2, 3, 4].map((cls) => {
+                    const isSelected = activeInjectId === cls;
+                    return (
+                      <button
+                        key={cls}
+                        onClick={() => injectArrhythmia(cls)}
+                        className={`glass-button w-full py-1 text-[10px] font-bold text-left px-2 flex items-center justify-between cursor-pointer transition-all duration-150 ${
+                          isSelected ? "ring-2 ring-white scale-[1.02]" : "hover:scale-[1.01]"
+                        }`}
+                        style={{
+                          borderColor: isSelected ? "#ffffff" : CLASS_COLORS[cls] + "35",
+                          color: isSelected ? "#ffffff" : CLASS_COLORS[cls],
+                          background: isSelected
+                            ? CLASS_COLORS[cls] + "40"
+                            : CLASS_COLORS[cls] + "10",
+                          boxShadow: isSelected ? `0 0 14px ${CLASS_COLORS[cls]}90` : "none",
+                        }}
+                      >
+                        <span className="truncate">[{cls}] {CLASS_LABELS[cls].split(" (")[0]}</span>
+                        {isSelected && (
+                          <span className="text-[8px] font-black uppercase tracking-wider px-1 py-0.2 rounded bg-white text-black">
+                            ACTIVE
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           </div>
@@ -786,7 +920,7 @@ export default function ECGDashboard() {
           {/* Row 3: Anomaly Log */}
           <div
             className="glass-panel flex flex-col overflow-hidden min-h-0"
-            style={{ flex: "3 1 0%" }}
+            style={{ flex: "2.5 1 0%" }}
           >
             <div
               className="flex items-center justify-between px-3 py-1.5 shrink-0"
@@ -818,7 +952,7 @@ export default function ECGDashboard() {
                 <tbody>
                   {anomalyLog.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-6 text-center text-white/15">
+                      <td colSpan={7} className="py-5 text-center text-white/15">
                         No anomalies detected. Start the stream or inject an arrhythmia.
                       </td>
                     </tr>
@@ -879,7 +1013,7 @@ export default function ECGDashboard() {
             </div>
           </div>
         </div>
-      </div>
+      </main>
 
       {/* ═══ BEAT INSPECTOR MODAL ═══ */}
       {inspectedBeat && (
@@ -912,7 +1046,7 @@ export default function ECGDashboard() {
               </div>
               <button
                 onClick={() => setInspectedBeat(null)}
-                className="glass-button p-1.5"
+                className="glass-button p-1.5 cursor-pointer"
               >
                 <X className="w-4 h-4 text-white/50" />
               </button>

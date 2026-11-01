@@ -178,13 +178,26 @@ async def health():
 
 
 @app.get("/api/next-beat")
-async def next_beat(force_class: Optional[int] = Query(None, ge=0, le=4)):
+def get_next_beat(
+    force_class: Optional[int] = None,
+    class_id: Optional[int] = None,
+    target_class: Optional[int] = None,
+):
+    requested_class = None
+    for candidate in (force_class, class_id, target_class):
+        if isinstance(candidate, int):
+            requested_class = candidate
+            break
+        elif isinstance(candidate, str) and candidate.strip().isdigit():
+            requested_class = int(candidate.strip())
+            break
+
     global beat_counter
 
-    if force_class is not None:
-        idxs = class_indices.get(force_class, [])
+    if requested_class is not None:
+        idxs = class_indices.get(requested_class, [])
         if not idxs:
-            raise HTTPException(404, f"No samples for class {force_class}")
+            raise HTTPException(404, f"No samples for class {requested_class}")
         row_idx = random.choice(idxs)
     else:
         row_idx = beat_counter % len(dataset)

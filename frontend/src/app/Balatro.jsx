@@ -631,8 +631,8 @@ const Balatro = ({
     }, [generation]);
 
     return (
-        <div ref={containerRef} className={`relative h-full w-full overflow-hidden ${className}`.trim()} style={style}>
-            <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" aria-hidden="true" />
+        <div ref={containerRef} className={`relative h-full w-full overflow-hidden pointer-events-none ${className}`.trim()} style={{ pointerEvents: 'none', ...style }}>
+            <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full pointer-events-none" style={{ pointerEvents: 'none' }} aria-hidden="true" />
         </div>
     );
 };
